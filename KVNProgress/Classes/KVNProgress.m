@@ -573,9 +573,11 @@ static KVNProgressConfiguration *configuration;
 
 		progressView.style = KVNProgressStyleHidden;
 
-		if (!progressView.progressWindow.hidden) {
+		if (progressView.progressWindow && !progressView.progressWindow.hidden) {
 			progressView.progressWindow.hidden = YES;
-			[progressView.originalKeyWindow makeKeyAndVisible];
+			if (progressView.originalKeyWindow) {
+				[progressView.originalKeyWindow makeKeyAndVisible];
+			}
 		}
 		
 		[UIApplication sharedApplication].statusBarStyle = [self sharedView].rootControllerStatusBarStyle;
@@ -916,23 +918,54 @@ static KVNProgressConfiguration *configuration;
 
 - (void)addToWindow
 {
-	self.originalKeyWindow = [UIApplication sharedApplication].keyWindow;
-	
+	UIWindow *anchorWindow = [self kvn_sceneCompatibleAnchorWindow];
+	self.originalKeyWindow = anchorWindow;
+
+	CGRect progressWindowFrame = anchorWindow ? anchorWindow.frame : [UIScreen mainScreen].bounds;
+	BOOL shouldCreateProgressWindow = (self.progressWindow == nil);
+
+	if (@available(iOS 13.0, *)) {
+		UIWindowScene *anchorWindowScene = anchorWindow.windowScene;
+
+		if (self.progressWindow && self.progressWindow.windowScene != anchorWindowScene) {
+			self.progressWindow.hidden = YES;
+			self.progressWindow = nil;
+			shouldCreateProgressWindow = YES;
+		}
+
+		if (anchorWindowScene) {
+			progressWindowFrame = anchorWindowScene.coordinateSpace.bounds;
+
+			if (shouldCreateProgressWindow) {
+				self.progressWindow = [[UIWindow alloc] initWithWindowScene:anchorWindowScene];
+			}
+		}
+	}
+
 	if (!self.progressWindow) {
-		self.progressWindow = [[UIWindow alloc] initWithFrame:self.originalKeyWindow.frame];
-		
+		self.progressWindow = [[UIWindow alloc] initWithFrame:progressWindowFrame];
+	}
+
+	if (!self.progressWindow.rootViewController) {
 		// That code makes the custom UIWindow handle the orientation changes.
 		// http://stackoverflow.com/a/27091111/2571566
 		self.progressWindow.rootViewController = [[KVNRotationViewController alloc] init];
 	}
-	
-	self.progressWindow.frame = self.originalKeyWindow.frame;
-	
+
+	self.progressWindow.frame = progressWindowFrame;
+
 	// Since iOS 9.0 set the windowsLevel to UIWindowLevelStatusBar is not working anymore.
 	// This trick, place the progressWindow on the top.
-	UIWindow *lastWindow = [[[UIApplication sharedApplication] windows] lastObject];
-	self.progressWindow.windowLevel = lastWindow.windowLevel + 1;
-	
+	UIWindowLevel highestWindowLevel = anchorWindow ? anchorWindow.windowLevel : UIWindowLevelNormal;
+	for (UIWindow *window in [self kvn_windowsForWindowLevelWithAnchorWindow:anchorWindow]) {
+		if (window == self.progressWindow || window.hidden || window.alpha <= 0.01f) {
+			continue;
+		}
+
+		highestWindowLevel = MAX(highestWindowLevel, window.windowLevel);
+	}
+	self.progressWindow.windowLevel = highestWindowLevel + 1;
+
 	[self.progressWindow makeKeyAndVisible];
 	[self addToView:self.progressWindow];
 }
@@ -1302,6 +1335,112 @@ static KVNProgressConfiguration *configuration;
 }
 
 #pragma mark - Helpers
+
+- (BOOL)kvn_isUsableAnchorWindow:(UIWindow *)window
+{
+	return (window
+			&& window != self.progressWindow
+			&& !window.hidden
+			&& window.alpha > 0.01f
+			&& window.rootViewController);
+}
+
+- (UIWindow *)kvn_firstUsableWindowInWindows:(NSArray<UIWindow *> *)windows
+							   keyWindowOnly:(BOOL)keyWindowOnly
+{
+	for (UIWindow *window in windows) {
+		if (keyWindowOnly && !window.isKeyWindow) {
+			continue;
+		}
+
+		if ([self kvn_isUsableAnchorWindow:window]) {
+			return window;
+		}
+	}
+
+	return nil;
+}
+
+- (NSArray<UIWindow *> *)kvn_candidateWindowsForActiveScene
+{
+	if (@available(iOS 13.0, *)) {
+		NSMutableArray<UIWindow *> *candidateWindows = [NSMutableArray array];
+		NSArray<NSNumber *> *activationStates = @[
+			@(UISceneActivationStateForegroundActive),
+			@(UISceneActivationStateForegroundInactive)
+		];
+
+		for (NSNumber *activationState in activationStates) {
+			for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+				if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != activationState.integerValue) {
+					continue;
+				}
+
+				UIWindowScene *windowScene = (UIWindowScene *)scene;
+				UIWindow *sceneWindow = [self kvn_firstUsableWindowInWindows:windowScene.windows
+																keyWindowOnly:YES];
+
+				if (!sceneWindow) {
+					sceneWindow = [self kvn_firstUsableWindowInWindows:windowScene.windows
+														  keyWindowOnly:NO];
+				}
+
+				if (sceneWindow) {
+					[candidateWindows addObject:sceneWindow];
+				}
+			}
+
+			if (candidateWindows.count > 0) {
+				break;
+			}
+		}
+
+		return candidateWindows;
+	}
+
+	return @[];
+}
+
+- (UIWindow *)kvn_sceneCompatibleAnchorWindow
+{
+	UIApplication *application = [UIApplication sharedApplication];
+	UIWindow *keyWindow = application.keyWindow;
+
+	if ([self kvn_isUsableAnchorWindow:keyWindow]) {
+		return keyWindow;
+	}
+
+	UIWindow *sceneWindow = [[self kvn_candidateWindowsForActiveScene] firstObject];
+	if (sceneWindow) {
+		return sceneWindow;
+	}
+
+	UIWindow *legacyKeyWindow = [self kvn_firstUsableWindowInWindows:application.windows
+													   keyWindowOnly:YES];
+	if (legacyKeyWindow) {
+		return legacyKeyWindow;
+	}
+
+	UIWindow *legacyWindow = [self kvn_firstUsableWindowInWindows:application.windows
+													keyWindowOnly:NO];
+	if (legacyWindow) {
+		return legacyWindow;
+	}
+
+	return keyWindow ?: application.windows.lastObject;
+}
+
+- (NSArray<UIWindow *> *)kvn_windowsForWindowLevelWithAnchorWindow:(UIWindow *)anchorWindow
+{
+	if (@available(iOS 13.0, *)) {
+		UIWindowScene *anchorWindowScene = anchorWindow.windowScene;
+		if (anchorWindowScene) {
+			return anchorWindowScene.windows;
+		}
+	}
+
+	return [UIApplication sharedApplication].windows;
+}
 
 - (void)removeAllSubLayersOfLayer:(CALayer *)layer
 {
